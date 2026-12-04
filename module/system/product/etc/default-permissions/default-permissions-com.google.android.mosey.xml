@@ -25,6 +25,7 @@
     <permission name="android.permission.ACCESS_BACKGROUND_LOCATION" />
     <permission name="android.permission.ACCESS_MEDIA_LOCATION" />
     <permission name="android.permission.ACCESS_LOCAL_NETWORK" />
+    <permission name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
   </exception>
 </exceptions>
 
