@@ -10,10 +10,11 @@ SUPER=$TOP/superproject
 # A patched copy of MiAirDrop's kernel directory; the submodule stays untouched.
 rm -rf "$TOP/kernel"
 cp -R "$HERE/../third_party/MiAirDrop/kernel" "$TOP/kernel"
-for p in "$HERE"/patches/*.patch; do
-    [ -e "$p" ] || continue
-    patch -d "$TOP" -p1 --no-backup-if-mismatch <"$p"
-done
+apply() { # dir patches...
+    local dir=$1; shift
+    for p in "$@"; do patch -d "$dir" -p1 --no-backup-if-mismatch <"$p"; done
+}
+apply "$TOP/kernel/wonder" "$HERE"/patches/wonder/*.patch
 . "$TOP/kernel/sources.conf"
 
 # Test suites and Fuchsia are not used; setup.sh fetches common and build itself.
@@ -29,5 +30,6 @@ git -C "$SUPER" config -f .gitmodules --get-regexp '\.path$' | cut -d' ' -f2 | g
 du -sh "$SUPER"
 
 "$TOP/kernel/setup.sh" "$TOP" "$SUPER"
+apply "$TOP/tree/vendor/qcom/opensource/wlan" "$HERE"/patches/wlan/*.patch
 df -h "$TOP"
 "$TOP/kernel/build.sh" "$TOP" "$OUT"

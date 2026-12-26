@@ -1,0 +1,115 @@
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -10,6 +10,7 @@
+ 
+ #define LOG_MODULE_NAME "mac80211"
+ 
++#include <linux/crc32.h>
+ #include <linux/netdevice.h>
+ #include <linux/rtnetlink.h>
+ #include <linux/etherdevice.h>
+@@ -19,6 +20,7 @@
+ #include <linux/compiler.h>
+ #include <linux/version.h>
+ #include <linux/limits.h>
++#include <linux/unaligned.h>
+ 
+ #include "core.h"
+ #include "mac80211.h"
+@@ -57,6 +59,9 @@
+ 	return 0;
+ }
+ 
++/* The provider reports no signal strength. */
++#define WONDER_RX_SIGNAL_DBM (-50)
++
+ /* local function implementation */
+ static bool wonder_80211_filter(struct ieee80211_hdr *hdr)
+ {
+@@ -73,6 +78,60 @@
+ 	return true;
+ }
+ 
++struct wonder_rx_radiotap {
++	struct ieee80211_radiotap_header hdr;
++	__le64 tsft;
++	__le32 channel;
++	s8 signal;
++	u8 pad;
++} __packed __aligned(2);
++
++/*
++ * The provider's radiotap header only carries the channel. Mosey drops
++ * management frames without TSFT and only needs it to be monotonic.
++ */
++static bool wonder_rx_add_tsft(struct sk_buff *skb)
++{
++	const u32 present = BIT(IEEE80211_RADIOTAP_CHANNEL);
++	struct wonder_rx_radiotap rtap = {};
++	struct ieee80211_radiotap_header *old;
++	unsigned int old_len = sizeof(*old) + sizeof(rtap.channel);
++
++	if (!pskb_may_pull(skb, old_len))
++		return false;
++	old = (struct ieee80211_radiotap_header *)skb->data;
++	if (old->it_version || le16_to_cpu(old->it_len) != old_len ||
++	    le32_to_cpu(old->it_present) != present)
++		return true;
++
++	rtap.hdr.it_len = cpu_to_le16(sizeof(rtap));
++	rtap.hdr.it_present = cpu_to_le32(present | BIT(IEEE80211_RADIOTAP_TSFT) |
++					  BIT(IEEE80211_RADIOTAP_DBM_ANTSIGNAL));
++	rtap.tsft = cpu_to_le64(ktime_get_ns() / NSEC_PER_USEC);
++	memcpy(&rtap.channel, old + 1, sizeof(rtap.channel));
++	rtap.signal = WONDER_RX_SIGNAL_DBM;
++
++	if (skb_cow_head(skb, sizeof(rtap) - old_len))
++		return false;
++	skb_push(skb, sizeof(rtap) - old_len);
++	memcpy(skb->data, &rtap, sizeof(rtap));
++	skb_reset_mac_header(skb);
++	return true;
++}
++
++/* The provider leaves the FCS on frames without setting the radiotap flag. */
++static void wonder_rx_trim_fcs(struct sk_buff *skb, unsigned int offset)
++{
++	unsigned int len = skb->len - offset;
++	const u8 *frame = skb->data + offset;
++
++	if (skb_is_nonlinear(skb) || len < 24 + FCS_LEN)
++		return;
++	len -= FCS_LEN;
++	if (~crc32_le(~0, frame, len) == get_unaligned_le32(frame + len))
++		skb_trim(skb, offset + len);
++}
++
+ static rx_handler_result_t wonder_rx_80211_frame(struct wonder_data *wonder, struct sk_buff *skb)
+ {
+ 	struct ieee80211_hdr *hdr;
+@@ -104,12 +163,11 @@
+ 	/*
+ 	 * Not an 802.11 header: the firmware delivers a received A-MSDU without
+ 	 * its first part (802.11 header, first subframe header and the start of
+-	 * its packet), so the buffer starts inside the first subframe. Dropping
+-	 * it lost most of what a Mac sent. The consumer reassembles it.
++	 * its packet). Mosey cannot reassemble it.
+ 	 */
+ 	if ((!ieee80211_is_mgmt(hdr->frame_control) && !ieee80211_is_data(hdr->frame_control)) ||
+ 	    (le16_to_cpu(hdr->frame_control) & IEEE80211_FCTL_VERS))
+-		goto deliver;
++		goto drop;
+ 	header_length = ieee80211_hdrlen(hdr->frame_control);
+ 	if (header_length < 24 || !pskb_may_pull(skb, radiotap_length + header_length))
+ 		goto drop;
+@@ -130,7 +188,9 @@
+ 			pr_err("Dropping frame with frame control: %x.\n", hdr->frame_control);
+ 		goto drop;
+ 	}
+-deliver:
++	wonder_rx_trim_fcs(skb, radiotap_length);
++	if (!wonder_rx_add_tsft(skb))
++		goto drop;
+ 	/* Populate necessary metadata for mac80211 */
+ 	skb->dev = wonder->vdev;
+ 

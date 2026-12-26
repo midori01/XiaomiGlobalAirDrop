@@ -1,0 +1,13 @@
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+@@ -286,8 +286,9 @@
+ 		hdd_err_rl("Failed to start wonder tap as either connection or link switch is in progress");
+ 		return -EBUSY;
+ 	}
++	/* Two non-ML STAs (Xiaomi dual Wi-Fi) coexist with the raw vdev. */
+ 	sta = policy_mgr_mode_specific_connection_count(psoc, PM_STA_MODE, NULL);
+-	if (sta >= 3 || (sta == 2 && policy_mgr_is_non_ml_sta_present(psoc))) {
++	if (sta >= 3) {
+ 		hdd_info("STA+STA present, wonder tap is not allowed");
+ 		return -EPERM;
+ 	}
