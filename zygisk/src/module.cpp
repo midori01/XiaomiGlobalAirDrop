@@ -147,6 +147,10 @@ public:
         }
     }
 
+    void preServerSpecialize([[maybe_unused]] zygisk::ServerSpecializeArgs *args) override {
+        api->setOption(zygisk::Option::DLCLOSE_MODULE_LIBRARY);
+    }
+
     // Two LSPlant engines in the GMS process make it hang, so stand down whenever GMS
     // Tweaks is active; it forces the same flags. The root companion can see /data/adb.
     bool hook_allowed() {
@@ -165,8 +169,8 @@ public:
         }
         LOGI("[*] postAppSpecialize entered in target process");
 
-        // 1. shadowhook_init
-        int sh_init = shadowhook_init(SHADOWHOOK_MODE_SHARED, false);
+        // 1. shadowhook_init. LSPlant calls the originals directly, which shared mode does not support.
+        int sh_init = shadowhook_init(SHADOWHOOK_MODE_UNIQUE, false);
         if (sh_init != 0) {
             LOGE("shadowhook_init failed: errno %d (%s)",
                  shadowhook_get_errno(), shadowhook_to_errmsg(shadowhook_get_errno()));

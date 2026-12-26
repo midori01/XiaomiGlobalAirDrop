@@ -1,0 +1,21 @@
+--- a/qca-wifi-host-cmn/dp/wifi3.0/be/dp_be_rx.c
++++ b/qca-wifi-host-cmn/dp/wifi3.0/be/dp_be_rx.c
+@@ -2759,11 +2759,15 @@
+ 	 * Advance the packet start pointer by total size of
+ 	 * pre-header TLV's
+ 	 */
+-	if (qdf_nbuf_is_frag(nbuf))
+-		qdf_nbuf_pull_head(nbuf, soc->rx_pkt_tlv_size);
+-	else
++	if (qdf_nbuf_is_frag(nbuf)) {
++		/* dp_rx_sg_create() did so for a raw A-MSDU in several buffers */
++		if (vdev->rx_decap_type != htt_cmn_pkt_type_raw ||
++		    !qdf_nbuf_is_nonlinear(nbuf))
++			qdf_nbuf_pull_head(nbuf, soc->rx_pkt_tlv_size);
++	} else {
+ 		qdf_nbuf_pull_head(nbuf, (msdu_metadata.l3_hdr_pad +
+ 				   soc->rx_pkt_tlv_size));
++	}
+ 
+ #ifdef WLAN_FEATURE_WONDER_PASSTHROUGH
+ 	if (qdf_unlikely(vdev->opmode == wlan_op_mode_passthrough &&

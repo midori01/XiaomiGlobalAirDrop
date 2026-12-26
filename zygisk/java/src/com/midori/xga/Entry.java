@@ -4,15 +4,12 @@ import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
 import java.io.FileWriter;
-import java.lang.reflect.Field;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.regex.Matcher;
-import java.util.regex.Pattern;
 
 /**
  * Forces the GMS nearby flags that let Quick Share use external sharing providers,
@@ -44,9 +41,7 @@ public class Entry {
 
         // Instrumentation.newApplication(ClassLoader, String, Context)
         public Object newApplication(Object[] args) throws Throwable {
-            if (args.length > 1 && args[1] instanceof ClassLoader) {
-                hookFlags((ClassLoader) args[1]);
-            }
+            hookFlags(args[3]);
             try {
                 return newApplicationOrig.invoke(args[0], Arrays.copyOfRange(args, 1, args.length));
             } catch (InvocationTargetException e) {
@@ -63,12 +58,12 @@ public class Entry {
         log("[!] newApplication hook unavailable; falling back to polling");
         Thread t = new Thread(() -> {
             try {
-                ClassLoader appLoader = waitForAppClassLoader(60, 500);
-                if (appLoader == null) {
-                    log("[X] Timed out waiting for GMS app ClassLoader");
+                Object app = waitForApplication(60, 500);
+                if (app == null) {
+                    log("[X] Timed out waiting for the GMS application");
                     return;
                 }
-                hookFlags(appLoader);
+                hookFlags(app);
             } catch (Throwable th) {
                 log("[X] Hook thread failed: " + th);
             }
@@ -77,17 +72,14 @@ public class Entry {
         t.start();
     }
 
-    private static ClassLoader waitForAppClassLoader(int tries, long sleepMs) {
+    private static Object waitForApplication(int tries, long sleepMs) {
         for (int i = 0; i < tries; i++) {
             try {
                 Class<?> atClass = Class.forName("android.app.ActivityThread");
                 Method m = atClass.getDeclaredMethod("currentApplication");
                 m.setAccessible(true);
                 Object app = m.invoke(null);
-                if (app != null) {
-                    ClassLoader cl = (ClassLoader) app.getClass().getMethod("getClassLoader").invoke(app);
-                    if (cl != null && findGmsBaseApk(cl) != null) return cl;
-                }
+                if (app != null) return app;
             } catch (Throwable ignored) {}
             try { Thread.sleep(sleepMs); } catch (InterruptedException e) { return null; }
         }
@@ -111,22 +103,28 @@ public class Entry {
         }
     }
 
-    private static void hookFlags(ClassLoader gmsLoader) {
-        if (FLAGS_HOOKED.getAndSet(true)) return;
-        String apkPath = findGmsBaseApk(gmsLoader);
-        if (apkPath == null) {
-            log("[X] GMS base.apk not found");
+    private static void hookFlags(Object context) {
+        String apkPath;
+        ClassLoader gmsLoader;
+        try {
+            Class<?> cls = Class.forName("android.content.Context");
+            if (!"com.google.android.gms".equals(cls.getMethod("getPackageName").invoke(context))) return;
+            apkPath = (String) cls.getMethod("getPackageCodePath").invoke(context);
+            gmsLoader = (ClassLoader) cls.getMethod("getClassLoader").invoke(context);
+        } catch (Throwable t) {
+            log("[X] Cannot locate the GMS APK: " + t);
             return;
         }
+        if (FLAGS_HOOKED.getAndSet(true)) return;
         File apk = new File(apkPath);
         String key = apkPath + "|" + apk.length() + "|" + apk.lastModified();
         Map<String, String[]> cache = readCache(key);
         boolean dirty = false;
         for (String flag : FORCED_TRUE_FLAGS) {
             String[] cached = cache.get(flag);
-            if (cached != null && hookMethod(gmsLoader, apkPath, flag, cached[0], cached[1])) continue;
+            if (cached != null && hookMethod(gmsLoader, flag, cached[0], cached[1])) continue;
             String[] found = scanFlag(apkPath, flag);
-            if (found != null && hookMethod(gmsLoader, apkPath, flag, found[0], found[1])) {
+            if (found != null && hookMethod(gmsLoader, flag, found[0], found[1])) {
                 cache.put(flag, found);
                 dirty = true;
             }
@@ -175,34 +173,19 @@ public class Entry {
     // Returns {className, method} of the boolean getter for a flag id.
     private static String[] scanFlag(String apkPath, String flagId) {
         try {
-            DexScanner.ScanResult result = DexScanner.scanApkForFlag(apkPath, flagId);
-            if (result == null) {
-                log("[X] Flag " + flagId + " not found in " + apkPath);
-                return null;
-            }
-            log("[*] DexScanner result: " + result);
-
-            String hookName = result.getterMethod;
-            if (hookName == null && "Z".equals(result.flagReturnType)) {
-                // Newer GMS inlines the getter: the flag method itself returns boolean.
-                hookName = result.flagMethod;
-            }
-            if (result.className == null || hookName == null) {
-                log("[X] No hookable boolean method for flag " + flagId);
-                return null;
-            }
-            return new String[]{result.className, hookName};
+            String[] getter = DexScanner.findFlagGetter(apkPath, flagId);
+            if (getter == null) log("[X] No boolean getter for flag " + flagId + " in " + apkPath);
+            return getter;
         } catch (Throwable t) {
             log("[X] Scanning for flag " + flagId + " failed: " + t);
             return null;
         }
     }
 
-    private static boolean hookMethod(ClassLoader gmsLoader, String apkPath, String flagId,
+    private static boolean hookMethod(ClassLoader gmsLoader, String flagId,
                                       String className, String hookName) {
         try {
-            ClassLoader targetLoader = resolveClassLoader(gmsLoader, apkPath, className);
-            Method targetMethod = targetLoader.loadClass(className).getDeclaredMethod(hookName);
+            Method targetMethod = gmsLoader.loadClass(className).getDeclaredMethod(hookName);
             if (targetMethod.getReturnType() != boolean.class) return false;
             targetMethod.setAccessible(true);
             Method callback = Hooker.class.getDeclaredMethod("forceTrue", Object[].class);
@@ -217,63 +200,6 @@ public class Entry {
             log("[X] Hooking flag " + flagId + " failed: " + t);
         }
         return false;
-    }
-
-    private static ClassLoader resolveClassLoader(ClassLoader initialLoader, String apkPath, String testClassName) {
-        if (initialLoader != null) {
-            try {
-                initialLoader.loadClass(testClassName);
-                return initialLoader;
-            } catch (Throwable ignored) {}
-        }
-        ClassLoader ccl = Thread.currentThread().getContextClassLoader();
-        if (ccl != null) {
-            try {
-                ccl.loadClass(testClassName);
-                return ccl;
-            } catch (Throwable ignored) {}
-        }
-        try {
-            Class<?> pclClass = Class.forName("dalvik.system.PathClassLoader");
-            return (ClassLoader) pclClass.getConstructor(String.class, ClassLoader.class)
-                    .newInstance(apkPath, ClassLoader.getSystemClassLoader());
-        } catch (Throwable ignored) {}
-        return initialLoader != null ? initialLoader : ClassLoader.getSystemClassLoader();
-    }
-
-    private static String findGmsBaseApk(ClassLoader gmsLoader) {
-        if (gmsLoader != null) {
-            Matcher m = Pattern.compile("(/[^\"\\s:;\\]]+/com\\.google\\.android\\.gms[^\"\\s:;\\]]*/base\\.apk)")
-                    .matcher(gmsLoader.toString());
-            if (m.find() && new File(m.group(1)).exists()) return m.group(1);
-            try {
-                Field pathListField = Class.forName("dalvik.system.BaseDexClassLoader").getDeclaredField("pathList");
-                pathListField.setAccessible(true);
-                Object pathList = pathListField.get(gmsLoader);
-                Field dexElementsField = pathList.getClass().getDeclaredField("dexElements");
-                dexElementsField.setAccessible(true);
-                for (Object element : (Object[]) dexElementsField.get(pathList)) {
-                    Field fileField = element.getClass().getDeclaredField("file");
-                    fileField.setAccessible(true);
-                    File f = (File) fileField.get(element);
-                    if (f != null && f.getAbsolutePath().contains("com.google.android.gms")
-                            && f.getName().equals("base.apk") && f.exists()) {
-                        return f.getAbsolutePath();
-                    }
-                }
-            } catch (Throwable ignored) {}
-        }
-        try (BufferedReader br = new BufferedReader(new FileReader("/proc/self/maps"))) {
-            String line;
-            while ((line = br.readLine()) != null) {
-                int idx = line.indexOf('/');
-                if (idx != -1 && line.contains("com.google.android.gms") && line.contains("base.apk")) {
-                    File f = new File(line.substring(idx).trim());
-                    if (f.exists()) return f.getAbsolutePath();
-                }
-            }
-        } catch (Throwable ignored) {}
-        return null;
     }
 
     private static void log(String msg) {

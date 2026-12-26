@@ -1,0 +1,52 @@
+diff --git a/lsplant/src/main/jni/art/runtime/class_linker.hpp b/lsplant/src/main/jni/art/runtime/class_linker.hpp
+index 073abf9..b1ee5d5 100644
+--- a/lsplant/src/main/jni/art/runtime/class_linker.hpp
++++ b/lsplant/src/main/jni/art/runtime/class_linker.hpp
+@@ -142,10 +142,10 @@ public:
+             HookSyms(handler, ShouldUseInterpreterEntrypoint);
+         }
+ 
+-        if (!HookSyms(handler, FixupStaticTrampolinesWithThread, FixupStaticTrampolines,
+-                      FixupStaticTrampolinesRaw)) {
+-            return false;
+-        }
++        // Backport from master: ART (e.g. Android 17) may inline these methods, so their
++        // absence is not an initialization failure. The MarkVisiblyInitialized path below covers it.
++        HookSyms(handler, FixupStaticTrampolinesWithThread, FixupStaticTrampolines,
++                 FixupStaticTrampolinesRaw);
+ 
+         if (!HookSyms(handler, RegisterNativeClassLinker, RegisterNative, RegisterNativeFast,
+                       RegisterNativeThread) ||
+diff --git a/lsplant/src/main/jni/art/runtime/jit/jit_code_cache.hpp b/lsplant/src/main/jni/art/runtime/jit/jit_code_cache.hpp
+index a21511e..7760c3d 100644
+--- a/lsplant/src/main/jni/art/runtime/jit/jit_code_cache.hpp
++++ b/lsplant/src/main/jni/art/runtime/jit/jit_code_cache.hpp
+@@ -26,6 +26,19 @@ class JitCodeCache {
+                                    backup(thiz, self);
+                                });
+ 
++    // Backport from master: on newer ART (e.g. Android 17) GarbageCollectCache is inlined
++    // and only DoCollection is exported. Hook it as the alternative, same movement logic.
++    CREATE_MEM_HOOK_STUB_ENTRY("_ZN3art3jit12JitCodeCache12DoCollectionEPNS_6ThreadE", void,
++                               DoCollection, (JitCodeCache * thiz, Thread *self), {
++                                   auto movements = GetJitMovements();
++                                   LOGD("Before jit cache collection, moving %zu hooked methods",
++                                        movements.size());
++                                   for (auto [target, backup] : movements) {
++                                       MoveObsoleteMethod(thiz, target, backup);
++                                   }
++                                   backup(thiz, self);
++                               });
++
+ public:
+     static bool Init(const HookHandler &handler) {
+         auto sdk_int = GetAndroidApiLevel();
+@@ -38,7 +51,7 @@ public:
+             }
+         }
+         if (sdk_int >= __ANDROID_API_N__) [[likely]] {
+-            if (!HookSyms(handler, GarbageCollectCache)) [[unlikely]] {
++            if (!HookSyms(handler, GarbageCollectCache, DoCollection)) [[unlikely]] {
+                 return false;
+             }
+         }

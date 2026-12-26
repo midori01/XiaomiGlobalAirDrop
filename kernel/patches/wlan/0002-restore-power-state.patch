@@ -1,0 +1,117 @@
+--- a/qcacld-3.0/components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c
++++ b/qcacld-3.0/components/mlme/core/src/wlan_mlme_vdev_mgr_interface.c
+@@ -1595,13 +1595,14 @@
+ static DEFINE_MUTEX(wt_vdev_trial_lock);
+ static bool wt_vdev_trial_claimed;
+ static struct wlan_objmgr_psoc *wt_vdev_trial_psoc;
++static struct wlan_objmgr_vdev *wt_vdev_trial_vdev;
+ 
+ static void wt_vdev_trial_release(struct wlan_objmgr_vdev *vdev)
+ {
+ 	mutex_lock(&wt_vdev_trial_lock);
+-	if (wt_vdev_trial_claimed && wlan_vdev_get_psoc(vdev) == wt_vdev_trial_psoc &&
+-	    wlan_vdev_mlme_get_opmode(vdev) == QDF_WONDER_PASSTHROUGH_MODE) {
++	if (wt_vdev_trial_claimed && vdev == wt_vdev_trial_vdev) {
+ 		wt_vdev_trial_psoc = NULL;
++		wt_vdev_trial_vdev = NULL;
+ 		wt_vdev_trial_claimed = false;
+ 		mlme_info("Wonder raw vdev %u released", wlan_vdev_get_id(vdev));
+ 	}
+@@ -1624,6 +1625,7 @@
+ 		goto out;
+ 	}
+ 	wt_vdev_trial_psoc = psoc;
++	wt_vdev_trial_vdev = vdev;
+ 	wt_vdev_trial_claimed = true;
+ 	mlme_info("Wonder raw vdev %u claimed", wlan_vdev_get_id(vdev));
+ out:
+@@ -1806,8 +1808,10 @@
+ 			  vdev_mlme->vdev->vdev_objmgr.vdev_id);
+ 	vdev_mlme->ext_vdev_ptr =
+ 		qdf_mem_common_alloc(sizeof(struct mlme_legacy_priv));
+-	if (!vdev_mlme->ext_vdev_ptr)
++	if (!vdev_mlme->ext_vdev_ptr) {
++		wt_vdev_trial_release(vdev_mlme->vdev);
+ 		return QDF_STATUS_E_NOMEM;
++	}
+ 
+ 	mlme_init_rate_config(vdev_mlme);
+ 	mlme_init_connect_chan_info_config(vdev_mlme);
+@@ -1834,6 +1838,7 @@
+ 				     &vdev_mlme->mgmt.generic.subtype);
+ 	if (QDF_IS_STATUS_ERROR(status)) {
+ 		mlme_err("Get vdev type failed; status:%d", status);
++		wt_vdev_trial_release(vdev_mlme->vdev);
+ 		mlme_ext_handler_destroy(vdev_mlme);
+ 		return status;
+ 	}
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_wondertap.c
+@@ -103,6 +103,7 @@
+ 	/* Concurrency state changed for the session, restored at teardown. */
+ 	bool tdls_offchan_disabled;
+ 	bool sta_ps_disabled;
++	bool idle_ps_disabled;
+ 	bool mlo_links_forced;
+ };
+ 
+@@ -212,17 +213,20 @@
+ static void hdd_wondertap_sta_powersave(struct hdd_wondertap_instance *instance,
+ 					bool allow)
+ {
+-	struct hdd_adapter *sta;
++	struct hdd_adapter *sta, *next = NULL;
+ 	struct wlan_hdd_link_info *link_info;
++	wlan_net_dev_ref_dbgid dbgid = NET_DEV_HOLD_IS_ANY_STA_CONNECTING;
+ 
+ 	if (instance->sta_ps_disabled == !allow)
+ 		return;
+ 	instance->sta_ps_disabled = !allow;
+-	sta = hdd_get_adapter(instance->hdd_ctx, QDF_STA_MODE);
+-	if (!sta)
+-		return;
+-	hdd_adapter_for_each_active_link_info(sta, link_info)
+-		wlan_hdd_set_powersave(link_info, allow, 0);
++	hdd_for_each_adapter_dev_held_safe(instance->hdd_ctx, sta, next, dbgid) {
++		if (sta->device_mode == QDF_STA_MODE) {
++			hdd_adapter_for_each_active_link_info(sta, link_info)
++				wlan_hdd_set_powersave(link_info, allow, 0);
++		}
++		hdd_adapter_dev_put_debug(sta, dbgid);
++	}
+ }
+ 
+ /* Xiaomi "ML STA MCC present, disable link": keep only the ML STA links that
+@@ -312,6 +316,11 @@
+ 		instance->mlo_links_forced = false;
+ 		policy_mgr_passthru_restore_ml_sta_links(instance->hdd_ctx->psoc);
+ 	}
++	if (instance->idle_ps_disabled && instance->hdd_ctx->pdev) {
++		instance->idle_ps_disabled = false;
++		wma_enable_disable_imps(
++			instance->hdd_ctx->pdev->pdev_objmgr.wlan_pdev_id, 1);
++	}
+ 	hdd_wondertap_sta_powersave(instance, true);
+ 	hdd_wondertap_offchan_tdls(instance, false);
+ }
+@@ -1016,6 +1025,7 @@
+ 	ret = hdd_wondertap_disable_idle_ps(adapter);
+ 	if (ret)
+ 		goto destroy_intf;
++	instance->idle_ps_disabled = true;
+ 	hdd_wondertap_sta_powersave(instance, false);
+ 
+ 	/*
+@@ -1172,11 +1182,7 @@
+ 		hdd_err("failed to destroy WonderTap interface: %d", status);
+ 
+ 	/* Xiaomi __wlan_hdd_stop_wondertap_intf order: IMPS, then idle timer. */
+-	if (normal_teardown && QDF_IS_STATUS_SUCCESS(status) &&
+-	    instance->hdd_ctx->pdev)
+-		wma_enable_disable_imps(
+-			instance->hdd_ctx->pdev->pdev_objmgr.wlan_pdev_id, 1);
+-	if (normal_teardown && QDF_IS_STATUS_SUCCESS(status))
++	if (normal_teardown)
+ 		hdd_wondertap_coex_restore(instance);
+ 	if (normal_teardown && QDF_IS_STATUS_SUCCESS(status) &&
+ 	    !hdd_is_any_interface_open(instance->hdd_ctx) &&

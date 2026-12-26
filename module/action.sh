@@ -6,7 +6,16 @@ SVC=com.google.android.moseyservice.IMoseyService/default
 yesno() { if "$@" >/dev/null 2>&1; then echo yes; else echo NO; fi; }
 has() { printf '%s\n' "$dump" | grep -q "$1"; }
 
+STATE_DIR=/metadata/xiaomi_global_airdrop
+# Not while a patched boot is still starting up: its marker must survive.
+if [ "$(cat /sys/module/firmware_class/parameters/path)" != "/data/adb/modules/xiaomi_global_airdrop/firmware" ] &&
+   [ -f "$STATE_DIR/failed" ]; then
+    rm -f "$STATE_DIR/failed" "$STATE_DIR/pending"
+    echo "Patched Wi-Fi is enabled again: reboot to retry."
+fi
 echo "Status: $(cat "$MODDIR/status" 2>/dev/null || echo 'not started yet')"
+mounted() { [ -f /system_ext/framework/com.google.android.moseylib.jar ] && [ -d /product/priv-app/MoseyApp ]; }
+echo "Module files mounted: $(yesno mounted) (needs a metamodule)"
 dump=$(dumpsys package "$PKG" 2>/dev/null)
 echo "Quick Share Extension: $(pm path "$PKG" 2>/dev/null | head -1 | cut -d: -f2)"
 echo "  privileged: $(yesno has 'privateFlags=.*PRIVILEGED')"
@@ -45,6 +54,5 @@ else
 fi
 echo "Wi-Fi firmware: $(cat /sys/kernel/peach_v2/wlan/fw/[0-9]*/version 2>/dev/null | head -1)"
 echo "Wonder: loaded=$(yesno test -d /sys/module/wonder) enable=$(cat /proc/sys/net/wonder/wonder_enable 2>/dev/null)"
-echo "  xga_wonder: loaded=$(yesno test -d /sys/module/xga_wonder) RX TSFT patched=$(cat /sys/module/xga_wonder/parameters/patched_frames 2>/dev/null) of $(cat /sys/module/xga_wonder/parameters/rx_frames 2>/dev/null) in-place rearms=$(cat /sys/module/xga_wonder/parameters/rearms 2>/dev/null)"
 echo "  wiphys: $(ls /sys/class/ieee80211 2>/dev/null | tr '\n' ' ')"
-echo "  ifaces: $(ls /sys/class/net 2>/dev/null | grep -E 'wonder|radiotap|awdl' | tr '\n' ' ')"
+echo "  ifaces: $(ls /sys/class/net 2>/dev/null | grep -E 'wonder|mosey' | tr '\n' ' ')"

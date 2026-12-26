@@ -1,0 +1,6 @@
+- Built from source: Wi-Fi driver, `wonder.ko`, `moseylib`, and the GMS hook.
+- Copies Quick Share Extension from the phone during install (install from Google Play first).
+- Works with Xiaomi dual Wi-Fi enabled by pausing the second connection during sessions.
+- Fixes stalled large files from iPhone and stuck sessions after an iPhone leaves range.
+- Requires an active metamodule at install, reports mount status via module action, and falls back to stock Wi-Fi after two failed boots.
+- Adds documentation in English, Chinese, Japanese, and Korean.

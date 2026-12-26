@@ -1,0 +1,226 @@
+--- a/core.h
++++ b/core.h
+@@ -45,6 +45,7 @@
+ 	bool syna_support_enable;
+ 	bool provider_ready;
+ 	bool rx_handler_registered;
++	bool hw_registered;
+ 	struct wondertap_data wondertap_data;
+ 	struct workqueue_struct *workqueue;
+ 	struct work_struct pdev_down_work;
+--- a/mac80211.c
++++ b/mac80211.c
+@@ -801,6 +801,7 @@
+ {
+ 	struct wonder_data *wonder = hw->priv;
+ 	/* This should turn off the hardware. */
++	cancel_delayed_work_sync(&wonder->tx_work);
+ 	wonder_rx_reset(wonder);
+ 	wonder_pdev_put(wonder);
+ 	wondertap_deinit(&wonder->wondertap_data);
+@@ -986,9 +987,13 @@
+ 	/* Populate necessary metadata for mac80211 */
+ 	wdev = ieee80211_vif_to_wdev(vif);
+ 	vdev = wdev->netdev;
++	/* wonder_sanity_check() holds the reference that wonder_rx_reset() drops. */
++	if (vdev != wonder->vdev) {
++		pr_err("Only one monitor interface is supported.\n");
++		return -EBUSY;
++	}
+ 	wonder->vif = vif;
+ 	wonder->iftype = wdev->iftype;
+-	wonder->vdev = vdev;
+ 	pr_debug("Added virtual interface %s (Type: %d), name %s, mtu %d\n",
+ 			wiphy_name(hw->wiphy), vif->type, vdev->name, vdev->mtu);
+ 	/* Configure mac address to phyiscal interface address */
+@@ -1227,6 +1232,7 @@
+ 		pr_err("Wonder Virtual Soft-MAC Driver loaded failed.\n");
+ 		return ret;
+ 	}
++	wonder->hw_registered = true;
+ 
+ 	wonder_get_regulator_domain(hw);
+ 	return 0;
+@@ -1235,7 +1241,9 @@
+ void wonder_features_exit(struct wonder_data *wonder)
+ {
+ 	cancel_delayed_work_sync(&wonder->tx_work);
+-	ieee80211_unregister_hw(wonder->hw);
++	if (wonder->hw_registered)
++		ieee80211_unregister_hw(wonder->hw);
++	wonder->hw_registered = false;
+ 	cancel_delayed_work_sync(&wonder->tx_work);
+ 	/* pdev_down_work runs on this workqueue and calls here: flushing the
+ 	 * queue from its own work item never returns (rmmod hangs in D state). */
+@@ -1348,14 +1356,18 @@
+ {
+ 	int ret;
+ 
++	/* Vendor commands run under the wiphy lock and call the ops directly. */
++	wiphy_lock(wonder->hw->wiphy);
+ 	wonder->wondertap_data.wonder_ops = ops;
+ 	wonder->wondertap_data.wifi_ver = version;
+ 	ret = wondertap_get_capabilities(&wonder->wondertap_data,
+ 					 &wonder->wondertap_data.cap);
+ 	if (ret)
+-		return ret;
+-	WRITE_ONCE(wonder->provider_ready, true);
+-	return 0;
++		wonder->wondertap_data.wonder_ops = NULL;
++	else
++		WRITE_ONCE(wonder->provider_ready, true);
++	wiphy_unlock(wonder->hw->wiphy);
++	return ret;
+ }
+ 
+ /* The provider tears down its own instance. Drop any consumer session the
+@@ -1366,6 +1378,9 @@
+ 	ieee80211_stop_queues(wonder->hw);
+ 	queue_work(wonder->workqueue, &wonder->pdev_down_work);
+ 	flush_workqueue(wonder->workqueue);
++	wiphy_lock(wonder->hw->wiphy);
++	wonder->wondertap_data.wonder_ops = NULL;
++	wiphy_unlock(wonder->hw->wiphy);
+ }
+ 
+ void wonder_mac80211_exit(struct wonder_data *wonder)
+@@ -1381,5 +1396,6 @@
+ 	rtnl_unlock();
+ 	wonder_features_exit(wonder);
+ 	destroy_workqueue(wonder->workqueue);
++	kfree(wonder->wondertap_data.cached_channel_schedule.channel_list);
+ 	ieee80211_free_hw(wonder->hw);
+ }
+--- a/nl80211_ven_cmd.c
++++ b/nl80211_ven_cmd.c
+@@ -106,6 +106,11 @@
+ 	WONDER_POL_SCALAR(WONDER_VEN_ATTR_FEATURE_ENABLE),
+ };
+ 
++static bool wonder_attr_present(const struct nlattr *attr, int min_len)
++{
++	return attr && nla_len(attr) >= min_len;
++}
++
+ static int wonder_vendor_cmd_set_frequency(struct wiphy *wiphy,
+ 					   struct wireless_dev *wdev,
+ 					   const void *data, int data_len)
+@@ -154,7 +159,8 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	if (!tb[WONDER_VEN_ATTR_TOP_FILTER_TYPE] || !tb[WONDER_VEN_ATTR_TOP_FILTER_PARAMS]) {
++	if (!wonder_attr_present(tb[WONDER_VEN_ATTR_TOP_FILTER_TYPE], sizeof(u32)) ||
++	    !tb[WONDER_VEN_ATTR_TOP_FILTER_PARAMS]) {
+ 		pr_err("Missing mandatory attributes: FILTER_TYPE or FILTER_PARAMS\n");
+ 		return -EINVAL;
+ 	}
+@@ -404,8 +410,11 @@
+ 	struct wonder_data *wonder = hw->priv;
+ 	struct sk_buff *skb;
+ 	u8 mac_addr[ETH_ALEN];
++	int ret;
+ 
+-	wondertap_get_interface_mac_address(&wonder->wondertap_data, mac_addr);
++	ret = wondertap_get_interface_mac_address(&wonder->wondertap_data, mac_addr);
++	if (ret)
++		return ret;
+ 
+ 	pr_debug("Handling GET_MAC. Found MAC: %02X:XX:XX:XX:XX:%02X\n",
+ 		mac_addr[0], mac_addr[5]);
+@@ -535,15 +544,15 @@
+ 		return -EINVAL;
+ 	}
+ 
+-	if (!tb[WONDER_VEN_ATTR_CHANNEL_SCHEDULE_LIST_LEN] ||
+-	    !tb[WONDER_VEN_ATTR_CHANNEL_SCHEDULE_NEXT_IDX] ||
+-	    !tb[WONDER_VEN_ATTR_CHANNEL_SCHEDULE_DWELL_TIME] ||
++	if (!wonder_attr_present(tb[WONDER_VEN_ATTR_CHANNEL_SCHEDULE_LIST_LEN], sizeof(u8)) ||
++	    !wonder_attr_present(tb[WONDER_VEN_ATTR_CHANNEL_SCHEDULE_NEXT_IDX], sizeof(u32)) ||
++	    !wonder_attr_present(tb[WONDER_VEN_ATTR_CHANNEL_SCHEDULE_DWELL_TIME], sizeof(u32)) ||
+ 	    !tb[WONDER_VEN_ATTR_CHANNEL_SCHEDULE_LIST]) {
+ 		pr_err("Missing mandatory attributes for channel schedule\n");
+ 		return -EINVAL;
+ 	}
+ 
+-	if (tb[WONDER_VEN_ATTR_CHANNEL_SCHEDULE_TSF_OFFSET]) {
++	if (wonder_attr_present(tb[WONDER_VEN_ATTR_CHANNEL_SCHEDULE_TSF_OFFSET], sizeof(u32))) {
+ 		struct wondertap_capability cap;
+ 		u32 tsf_offset_us;
+ 		u32 mac_tsf;
+@@ -564,7 +573,8 @@
+ 		tsf_offset_us = nla_get_u32(tb[WONDER_VEN_ATTR_CHANNEL_SCHEDULE_TSF_OFFSET]);
+ 		params.target_switch_time_tsf =
+ 			mac_tsf + cap.maximum_channel_switch_time_us + tsf_offset_us;
+-	} else if (tb[WONDER_VEN_ATTR_CHANNEL_SCHEDULE_SWITCH_TIME]) {
++	} else if (wonder_attr_present(tb[WONDER_VEN_ATTR_CHANNEL_SCHEDULE_SWITCH_TIME],
++				       sizeof(u32))) {
+ 		params.target_switch_time_tsf =
+ 			nla_get_u32(tb[WONDER_VEN_ATTR_CHANNEL_SCHEDULE_SWITCH_TIME]);
+ 	} else {
+@@ -615,6 +625,11 @@
+ 				nla_get_u32(entry_tb[WONDER_VEN_ATTR_CHANNEL_LIST_ENTRY_ROLE]);
+ 			i++;
+ 		}
++		if (i != params.channel_list_len) {
++			pr_err("Fewer entries than specified in channel_list_len\n");
++			kfree(params.channel_list);
++			return -EINVAL;
++		}
+ 	}
+ 
+ 	wondertap_channel_schedule_request(&wonder->wondertap_data, &params);
+--- a/ssr.c
++++ b/ssr.c
+@@ -23,7 +23,10 @@
+ 	/* Same recovery as Google's and Xiaomi's stock consumer: re-register the
+ 	 * hw so any monitor interface and session state are dropped. */
+ 	wonder_features_exit(wonder);
+-	wonder_features_init(wonder);
++	if (wonder_features_init(wonder)) {
++		WRITE_ONCE(wonder->provider_ready, false);
++		return;
++	}
+ 	ieee80211_wake_queues(wonder->hw);
+ }
+ 
+--- a/wondertap.c
++++ b/wondertap.c
+@@ -112,13 +112,13 @@
+ 			if (ret) {
+ 				pr_err(
+ 					"Failed to get capabilities for channel schedule\n");
+-				goto out;
++				goto undo_init;
+ 			}
+ 
+ 			ret = wondertap_get_mac_tsf(wondertap, &mac_tsf);
+ 			if (ret) {
+ 				pr_err("Failed to get TSF for channel schedule\n");
+-				goto out;
++				goto undo_init;
+ 			}
+ 
+ 			wondertap->cached_channel_schedule.target_switch_time_tsf =
+@@ -136,6 +136,11 @@
+ out:
+ 	mutex_unlock(&wondertap->lock);
+ 	return ret;
++
++undo_init:
++	mutex_unlock(&wondertap->lock);
++	wondertap_deinit(wondertap);
++	return ret;
+ }
+ 
+ void wondertap_deinit(struct wondertap_data *wondertap)
+@@ -269,8 +274,7 @@
+ {
+ 	mutex_lock(&wondertap->lock);
+ 
+-	memcpy(wondertap->cached_country_code, country_code,
+-	       sizeof(wondertap->cached_country_code));
++	strscpy_pad(wondertap->cached_country_code, country_code);
+ 	wondertap->cache_flags |= WONDERTAP_CACHE_COUNTRY_CODE_SET;
+ 
+ 	mutex_unlock(&wondertap->lock);

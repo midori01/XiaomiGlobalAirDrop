@@ -1,0 +1,158 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      artifact: ${{ steps.reuse.outputs.artifact }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      # The build is slow. Artifacts, unlike the Actions cache, can be read from every
+      # branch and tag, so reuse the modules of any run that had the same kernel inputs.
+      - name: Reuse an earlier build
+        id: reuse
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          name=kmods-$(git ls-tree HEAD kernel third_party/MiAirDrop | sha256sum | cut -c1-16)
+          echo "artifact=$name" >>"$GITHUB_OUTPUT"
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name" \
+            --jq '[.artifacts[] | select(.expired | not)][0].workflow_run.id // empty') || run=
+          if [ -n "$run" ] && gh run download "$run" -R "$GITHUB_REPOSITORY" -n "$name" -D out-ko; then
+            echo "found=true" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Free disk space
+        if: steps.reuse.outputs.found != 'true'
+        run: |
+          df -h /
+          [ "$(df --output=avail -BG / | tail -1 | tr -dc 0-9)" -lt 60 ] || exit 0
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache /usr/share/swift /usr/local/share/powershell /opt/az /opt/microsoft
+          docker system prune -af >/dev/null
+          df -h /
+
+      # Holds the finished kernel, so that a changed patch only rebuilds the modules it touches.
+      - name: Restore the Bazel cache
+        id: cache
+        if: steps.reuse.outputs.found != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$HOME/bazel-cache"
+          name=bazel-cache-$(git ls-tree HEAD kernel/build.sh third_party/MiAirDrop | sha256sum | cut -c1-16)
+          echo "artifact=$name" >>"$GITHUB_OUTPUT"
+          run=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name" \
+            --jq '[.artifacts[] | select(.expired | not)][0].workflow_run.id // empty') || run=
+          if [ -n "$run" ] &&
+             gh run download "$run" -R "$GITHUB_REPOSITORY" -n "$name" -D "$RUNNER_TEMP"; then
+            tar -C "$HOME/bazel-cache" --zstd -xf "$RUNNER_TEMP/bazel-cache.tar.zst"
+            rm "$RUNNER_TEMP/bazel-cache.tar.zst"
+            echo "found=true" >>"$GITHUB_OUTPUT"
+          fi
+
+      - name: Build
+        id: build
+        if: steps.reuse.outputs.found != 'true'
+        run: |
+          git submodule update --init third_party/MiAirDrop
+          BAZEL_CACHE=$HOME/bazel-cache JOBS=$(nproc) kernel/build.sh "$HOME/kernel" out-ko
+
+      - name: Pack the Bazel cache
+        id: pack
+        if: steps.build.outcome == 'success' && steps.cache.outputs.found != 'true'
+        run: |
+          du -sh "$HOME/bazel-cache"
+          tar -C "$HOME/bazel-cache" --zstd -cf "$RUNNER_TEMP/bazel-cache.tar.zst" .
+          ls -l "$RUNNER_TEMP/bazel-cache.tar.zst"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: steps.pack.outcome == 'success'
+        with:
+          name: ${{ steps.cache.outputs.artifact }}
+          path: ${{ runner.temp }}/bazel-cache.tar.zst
+          compression-level: 0
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: ${{ steps.reuse.outputs.artifact }}
+          path: out-ko/*.ko
+          if-no-files-found: error
+
+  userspace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: |
+          git submodule update --init
+          git -C third_party/LSPlant submodule update --init --recursive lsplant/src/main/jni/external/dex_builder
+          pipx install cmake==4.1.2  # ShadowHook needs CMake 4
+          export PATH="$HOME/.local/bin:$PATH"
+          ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME ./build.sh out/module
+          tar -C out -cf module.tar module
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: userspace
+          path: module.tar
+          if-no-files-found: error
+
+  package:
+    needs: [kernel, userspace]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Package
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KMODS: ${{ needs.kernel.outputs.artifact }}
+        run: |
+          gh run download "$GITHUB_RUN_ID" -n "$KMODS" -D kmods
+          gh run download "$GITHUB_RUN_ID" -n userspace
+          tar xf module.tar
+          firmware/fetch.sh fw
+          version=$(sed -n 's/^version=//p' module/module.prop)
+          [ "$GITHUB_REF_TYPE" != tag ] || [ "$GITHUB_REF_NAME" = "$version" ]
+          ./package.sh module kmods fw "dist/XiaomiGlobalAirDrop-$version.zip"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: dist/*.zip
+          archive: false
+          if-no-files-found: error
+
+      - name: Publish release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/*.zip --verify-tag \
+            --title "Quick Share AirDrop $GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md

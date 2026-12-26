@@ -1,0 +1,138 @@
+--- a/qca-wifi-host-cmn/dp/wifi3.0/dp_tx_flow_control.c
++++ b/qca-wifi-host-cmn/dp/wifi3.0/dp_tx_flow_control.c
+@@ -1136,7 +1136,9 @@
+ 		bool deferred;
+ 
+ 		qdf_spin_lock_bh(&pool->flow_pool_lock);
+-		deferred = pool->status == FLOW_POOL_INVALID &&
++		/* The last descriptor may have freed the pool by now. */
++		deferred = (pool->status == FLOW_POOL_INVALID ||
++			    pool->status == FLOW_POOL_INACTIVE) &&
+ 			   !pool->pool_create_cnt;
+ 		qdf_spin_unlock_bh(&pool->flow_pool_lock);
+ 		if (deferred) {
+--- a/qcacld-3.0/components/dp/dispatcher/inc/wlan_dp_ucfg_api.h
++++ b/qcacld-3.0/components/dp/dispatcher/inc/wlan_dp_ucfg_api.h
+@@ -528,6 +528,18 @@
+ QDF_STATUS
+ ucfg_dp_passthrough_stop_tx(struct wlan_objmgr_vdev *vdev,
+ 			    uint32_t timeout_ms);
++
++/**
++ * ucfg_dp_passthrough_discard_tx() - forget raw TX that never completed
++ * @vdev: Wonder passthrough VDEV that firmware has stopped
++ *
++ * The descriptors and buffers stay with DP, which frees them as for any other
++ * VDEV. Call after ucfg_dp_passthrough_stop_tx().
++ *
++ * Return: QDF_STATUS_E_BUSY while a submitter or callback is active
++ */
++QDF_STATUS
++ucfg_dp_passthrough_discard_tx(struct wlan_objmgr_vdev *vdev);
+ #else
+ static inline QDF_STATUS
+ ucfg_dp_passthrough_register_txrx_ops(struct wlan_objmgr_vdev *vdev,
+--- a/qcacld-3.0/components/dp/dispatcher/src/wlan_dp_ucfg_api.c
++++ b/qcacld-3.0/components/dp/dispatcher/src/wlan_dp_ucfg_api.c
+@@ -1586,6 +1586,34 @@
+ 	}
+ 	return QDF_STATUS_SUCCESS;
+ }
++
++QDF_STATUS
++ucfg_dp_passthrough_discard_tx(struct wlan_objmgr_vdev *vdev)
++{
++	struct wlan_dp_link *dp_link = dp_get_vdev_priv_obj(vdev);
++	struct wlan_dp_intf *dp_intf;
++	qdf_list_node_t *node;
++
++	if (qdf_unlikely(!dp_link || !dp_link->dp_intf))
++		return QDF_STATUS_E_INVAL;
++	dp_intf = dp_link->dp_intf;
++
++	qdf_spin_lock_bh(&dp_intf->passthrough_tx_lock);
++	if (qdf_atomic_read(&dp_intf->num_active_task)) {
++		qdf_spin_unlock_bh(&dp_intf->passthrough_tx_lock);
++		return QDF_STATUS_E_BUSY;
++	}
++	/* A completion without a token is ignored. */
++	while (QDF_IS_STATUS_SUCCESS(qdf_list_remove_front(
++			&dp_intf->passthrough_tx_tokens, &node)))
++		qdf_mem_free(qdf_container_of(node,
++					      struct dp_passthrough_tx_token,
++					      node));
++	qdf_atomic_set(&dp_intf->passthrough_tx_outstanding, 0);
++	qdf_spin_unlock_bh(&dp_intf->passthrough_tx_lock);
++
++	return QDF_STATUS_SUCCESS;
++}
+ #endif
+ 
+ QDF_STATUS ucfg_dp_softap_register_txrx_ops(struct wlan_objmgr_vdev *vdev,
+--- a/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
++++ b/qcacld-3.0/core/hdd/src/wlan_hdd_main.c
+@@ -8925,6 +8925,7 @@
+ 	u8 vdev_id;
+ 	u32 stop_timeout = WLAN_PASSTHROUGH_VDEV_STOP_EVT;
+ 	u32 generation;
++	bool tx_pending = false;
+ 	QDF_STATUS status;
+ 
+ 	if (!adapter || adapter->device_mode != QDF_WONDER_PASSTHROUGH_MODE)
+@@ -8970,13 +8971,13 @@
+ 			status = QDF_STATUS_E_INVAL;
+ 			goto stop_failed;
+ 		}
+-		status = ucfg_dp_passthrough_stop_tx(vdev, stop_timeout);
++		/*
++		 * Firmware may hold frames for a peer that is out of reach
++		 * until the VDEV stops, so do not insist on the drain yet.
++		 */
++		status = ucfg_dp_passthrough_stop_tx(vdev, 500);
+ 		hdd_objmgr_put_vdev_by_user(vdev, WLAN_DP_ID);
+-		if (QDF_IS_STATUS_ERROR(status)) {
+-			hdd_err("failed to drain passthrough TX for vdev %u: %d",
+-				vdev_id, status);
+-			goto stop_failed;
+-		}
++		tx_pending = QDF_IS_STATUS_ERROR(status);
+ 	}
+ 
+ 	if (qdf_atomic_read(&adapter->passthrough_pe_session_owned)) {
+@@ -8997,6 +8998,23 @@
+ 			goto stop_failed;
+ 		}
+ 	}
++
++	if (tx_pending) {
++		vdev = hdd_objmgr_get_vdev_by_user(adapter->deflink, WLAN_DP_ID);
++		if (!vdev) {
++			status = QDF_STATUS_E_INVAL;
++			goto stop_failed;
++		}
++		status = ucfg_dp_passthrough_stop_tx(vdev, 500);
++		if (QDF_IS_STATUS_ERROR(status))
++			status = ucfg_dp_passthrough_discard_tx(vdev);
++		hdd_objmgr_put_vdev_by_user(vdev, WLAN_DP_ID);
++		if (QDF_IS_STATUS_ERROR(status)) {
++			hdd_err("failed to drain passthrough TX for vdev %u: %d",
++				vdev_id, status);
++			goto stop_failed;
++		}
++	}
+ 	qdf_atomic_dec(&adapter->passthrough_stop_in_progress);
+ 
+ 	status = hdd_passthrough_unmap_tx_pool(adapter);
+@@ -9004,6 +9022,12 @@
+ 		adapter->passthrough_teardown_failed = true;
+ 		return status;
+ 	}
++	/*
++	 * Discarded descriptors no longer lead to this VDEV. Wait for the
++	 * completions that looked it up before.
++	 */
++	if (tx_pending)
++		synchronize_rcu();
+ 	if (hdd_passthrough_destroy_owned_vdev(adapter))
+ 		return QDF_STATUS_E_FAILURE;
+ 

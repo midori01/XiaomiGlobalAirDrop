@@ -87,7 +87,19 @@
  static rx_handler_result_t wonder_rx_80211_frame(struct wonder_data *wonder, struct sk_buff *skb)
  {
  	struct ieee80211_hdr *hdr;
-@@ -104,12 +163,11 @@
+@@ -80,6 +139,11 @@
+ 	struct net_device *vdev = NULL;
+ 	u16 radiotap_length, header_length;
+ 
++	/* The header is rewritten below, and packet taps may hold this skb. */
++	skb = skb_share_check(skb, GFP_ATOMIC);
++	if (!skb)
++		return RX_HANDLER_CONSUMED;
++
+ 	if (!wonder || !wonder->vdev) {
+ 		pr_err("RX received but interface not active. Dropping.\n");
+ 		goto drop;
+@@ -104,12 +168,11 @@
  	/*
  	 * Not an 802.11 header: the firmware delivers a received A-MSDU without
  	 * its first part (802.11 header, first subframe header and the start of
@@ -102,7 +114,7 @@
  	header_length = ieee80211_hdrlen(hdr->frame_control);
  	if (header_length < 24 || !pskb_may_pull(skb, radiotap_length + header_length))
  		goto drop;
-@@ -130,7 +188,9 @@
+@@ -130,7 +193,9 @@
  			pr_err("Dropping frame with frame control: %x.\n", hdr->frame_control);
  		goto drop;
  	}
