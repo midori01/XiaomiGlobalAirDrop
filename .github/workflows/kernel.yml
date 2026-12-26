@@ -1,0 +1,44 @@
+name: Kernel modules
+
+on:
+  push:
+    branches: [main, v2]
+    paths:
+      - kernel/**
+      - third_party/MiAirDrop
+      - .github/workflows/kernel.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          submodules: true
+
+      - name: Free disk space
+        run: |
+          df -h
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache /usr/share/swift /usr/local/share/powershell /opt/az /opt/microsoft
+          docker system prune -af >/dev/null
+          df -h
+
+      - name: Build
+        run: JOBS=$(nproc) kernel/build.sh "$HOME/kernel" out-ko
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: kmods
+          path: out-ko/*.ko
+          if-no-files-found: error

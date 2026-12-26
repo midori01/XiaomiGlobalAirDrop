@@ -1,0 +1,3 @@
+[submodule "third_party/MiAirDrop"]
+	path = third_party/MiAirDrop
+	url = https://github.com/wxxsfxyzm/MiAirDrop.git
